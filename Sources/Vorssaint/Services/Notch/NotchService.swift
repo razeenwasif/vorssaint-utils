@@ -3542,8 +3542,8 @@ final class NotchService: ObservableObject {
             && (idleContent != .none || compactActivity != nil || !geometry.isNotched || mascotWantsRoom)
         guard wanted else { stopMenuSpaceMonitoring(); return }
         guard menuSpaceTimer == nil else { return }
-        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.readMenuSpace() }
-        timer.tolerance = 0.2
+        let timer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in self?.readMenuSpace() }
+        timer.tolerance = 1.5
         menuSpaceTimer = timer
         RunLoop.main.add(timer, forMode: .common)
         readMenuSpace()

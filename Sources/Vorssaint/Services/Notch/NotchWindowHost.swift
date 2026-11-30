@@ -643,7 +643,7 @@ final class NotchWindowHost: NSObject, CAAnimationDelegate {
     }
 
     private var missionControlCheckInterval: TimeInterval {
-        overviewWasVisible || concealedForMissionControl ? 0.08 : 0.25
+        overviewWasVisible || concealedForMissionControl ? 0.08 : 0.65
     }
 
     private func updateMissionControlTimer() {
@@ -658,7 +658,7 @@ final class NotchWindowHost: NSObject, CAAnimationDelegate {
             let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
                 self?.refreshMissionControlState()
             }
-            timer.tolerance = interval / 2
+            timer.tolerance = interval >= 0.5 ? 0.2 : 0.02
             missionControlTimer = timer
             RunLoop.main.add(timer, forMode: .common)
         }
