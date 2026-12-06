@@ -69,19 +69,71 @@ struct ScratchpadDocument: Codable, Equatable {
     static let maximumPadCount = 12
     static let maximumNameLength = 40
 
+    static let tombstoneTTLMs: Double = 30 * 24 * 60 * 60 * 1000
+
     var pads: [ScratchpadPad]
     var selectedID: UUID
+    var tombstones: [String: Double]?
+
+    init(pads: [ScratchpadPad], selectedID: UUID, tombstones: [String: Double]? = nil) {
+        self.pads = pads
+        self.selectedID = selectedID
+        self.tombstones = (tombstones?.isEmpty == false) ? tombstones : nil
+    }
+
+    static func tombstoneKey(for name: String) -> String {
+        let invalid = CharacterSet(charactersIn: "/\\:\0\n\r")
+        let joined = name.components(separatedBy: invalid).joined(separator: "-").trimmingCharacters(in: .whitespacesAndNewlines)
+        let stripped = joined.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        return (stripped.isEmpty ? "Note" : stripped).lowercased()
+    }
+
+    static func cleanedTombstones(_ raw: [String: Double]?, now: Date = Date()) -> [String: Double]? {
+        guard let raw, !raw.isEmpty else { return nil }
+        let nowMs = floor(now.timeIntervalSince1970 * 1000)
+        var out: [String: Double] = [:]
+        for (k, ts) in raw {
+            let key = k.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !key.isEmpty, ts.isFinite, ts > 0, nowMs - ts <= Self.tombstoneTTLMs else { continue }
+            out[key] = floor(ts)
+        }
+        return out.isEmpty ? nil : out
+    }
+
+    mutating func recordTombstone(forName name: String, at now: Date = Date()) {
+        var next = Self.cleanedTombstones(tombstones, now: now) ?? [:]
+        next[Self.tombstoneKey(for: name)] = floor(now.timeIntervalSince1970 * 1000)
+        tombstones = next
+    }
+
+    mutating func clearTombstone(forName name: String) {
+        guard var next = tombstones else { return }
+        next.removeValue(forKey: Self.tombstoneKey(for: name))
+        tombstones = next.isEmpty ? nil : next
+    }
+
+    mutating func mergeTombstones(from external: [String: Double]?, now: Date = Date()) -> Bool {
+        let existing = Self.cleanedTombstones(tombstones, now: now) ?? [:]
+        let incoming = Self.cleanedTombstones(external, now: now) ?? [:]
+        guard !incoming.isEmpty else { return false }
+        var merged = existing
+        for (k, ts) in incoming { merged[k] = max(merged[k] ?? 0, ts) }
+        let next: [String: Double]? = merged.isEmpty ? nil : merged
+        if next != tombstones { tombstones = next; return true }
+        return false
+    }
 
     static func initial(defaultName: String,
                         id: UUID = UUID(),
                         text: String = "",
-                        modifiedAt: Date? = nil) -> ScratchpadDocument {
+                        modifiedAt: Date? = nil,
+                        tombstones: [String: Double]? = nil) -> ScratchpadDocument {
         let name = ScratchpadSupport.nextPadName(defaultName: defaultName, existingNames: [])
         let pad = ScratchpadPad(id: id,
                                 name: name,
                                 text: text,
                                 modifiedAt: text.isEmpty ? nil : modifiedAt)
-        return ScratchpadDocument(pads: [pad], selectedID: pad.id)
+        return ScratchpadDocument(pads: [pad], selectedID: pad.id, tombstones: tombstones)
     }
 
     static func decoded(_ data: Data?, defaultName: String) -> ScratchpadDocument? {
@@ -107,10 +159,11 @@ struct ScratchpadDocument: Codable, Equatable {
                                            text: pad.text,
                                            modifiedAt: pad.text.isEmpty ? nil : pad.modifiedAt))
         }
-        guard !cleanPads.isEmpty else { return .initial(defaultName: defaultName) }
+        let cleanTombs = Self.cleanedTombstones(tombstones)
+        guard !cleanPads.isEmpty else { return .initial(defaultName: defaultName, tombstones: cleanTombs) }
         let selection = cleanPads.contains(where: { $0.id == selectedID })
             ? selectedID : cleanPads[0].id
-        return ScratchpadDocument(pads: cleanPads, selectedID: selection)
+        return ScratchpadDocument(pads: cleanPads, selectedID: selection, tombstones: cleanTombs)
     }
 
     func addingPad(defaultName: String, id: UUID = UUID()) -> ScratchpadDocument? {
@@ -120,6 +173,7 @@ struct ScratchpadDocument: Codable, Equatable {
                                                  existingNames: pads.map(\.name))
         next.pads.append(ScratchpadPad(id: id, name: name, text: "", modifiedAt: nil))
         next.selectedID = id
+        next.clearTombstone(forName: name)
         return next
     }
 
@@ -130,18 +184,24 @@ struct ScratchpadDocument: Codable, Equatable {
         return next
     }
 
-    func renaming(_ id: UUID, to proposedName: String) -> ScratchpadDocument? {
+    func renaming(_ id: UUID, to proposedName: String, now: Date = Date()) -> ScratchpadDocument? {
         let name = ScratchpadSupport.sanitizedPadName(proposedName)
         guard !name.isEmpty, let index = pads.firstIndex(where: { $0.id == id }) else { return nil }
         var next = self
+        let oldName = next.pads[index].name
         next.pads[index].name = name
+        if Self.tombstoneKey(for: oldName) != Self.tombstoneKey(for: name) {
+            next.recordTombstone(forName: oldName, at: now)
+        }
+        next.clearTombstone(forName: name)
         return next
     }
 
-    func removing(_ id: UUID) -> ScratchpadDocument? {
+    func removing(_ id: UUID, now: Date = Date()) -> ScratchpadDocument? {
         guard pads.count > 1, let index = pads.firstIndex(where: { $0.id == id }) else { return nil }
         var next = self
-        next.pads.remove(at: index)
+        let removed = next.pads.remove(at: index)
+        next.recordTombstone(forName: removed.name, at: now)
         if selectedID == id {
             next.selectedID = next.pads[min(index, next.pads.count - 1)].id
         }
@@ -153,6 +213,7 @@ struct ScratchpadDocument: Codable, Equatable {
               pads[index].text != text else { return }
         pads[index].text = text
         pads[index].modifiedAt = text.isEmpty ? nil : modifiedAt
+        if !text.isEmpty { clearTombstone(forName: pads[index].name) }
     }
 
     mutating func applyRetention(_ retention: ScratchpadRetention, now: Date) {

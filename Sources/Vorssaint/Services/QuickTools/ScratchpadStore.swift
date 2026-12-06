@@ -69,6 +69,16 @@ struct ScratchpadStore {
         return true
     }
 
+    func readExternalDocument(defaultName: String) -> ScratchpadDocument? {
+        guard let directoryURL else { return nil }
+        let url = directoryURL.appendingPathComponent("Scratchpad.json")
+        guard let data = try? Self.readIfPresent(at: url),
+              let decoded = try? JSONDecoder().decode(ScratchpadDocument.self, from: data) else {
+            return nil
+        }
+        return decoded.sanitized(defaultName: defaultName)
+    }
+
     private static func readIfPresent(at url: URL) throws -> Data? {
         do {
             return try Data(contentsOf: url)

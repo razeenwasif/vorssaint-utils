@@ -61,23 +61,52 @@ final class NotesSyncService: ObservableObject {
         directory.appendingPathComponent(safeFileStem(for: padName) + ".md")
     }
 
-    func syncWithDisk(document: ScratchpadDocument) -> (document: ScratchpadDocument, changed: Bool) {
+    func syncWithDisk(document: ScratchpadDocument,
+                      hadronDir: URL = NotesSyncService.hadronNotesURL,
+                      iCloudDir: URL? = nil,
+                      now: Date = Date()) -> (document: ScratchpadDocument, changed: Bool) {
         let fm = FileManager.default
-        let hadronDir = Self.hadronNotesURL
         try? fm.createDirectory(at: hadronDir, withIntermediateDirectories: true)
 
-        if iCloudSyncEnabled {
-            syncICloudMirrorWithHadron(hadronDir: hadronDir, iCloudDir: Self.iCloudNotesURL)
+        var next = document
+        var tombstones = ScratchpadDocument.cleanedTombstones(next.tombstones, now: now) ?? [:]
+        var changed = false
+
+        let resolvedCloudDir: URL? = iCloudDir ?? (iCloudSyncEnabled ? Self.iCloudNotesURL : nil)
+        if let cloudDir = resolvedCloudDir {
+            syncICloudMirrorWithHadron(hadronDir: hadronDir, iCloudDir: cloudDir, tombstones: tombstones)
         }
 
         let diskEntries = Self.scanMarkdownFiles(in: hadronDir, coordinated: false)
         var byLowerStem: [String: (url: URL, stem: String, text: String, modifiedAt: Date)] = [:]
-        for entry in diskEntries {
-            byLowerStem[entry.stem.lowercased()] = entry
-        }
+        for entry in diskEntries { byLowerStem[entry.stem.lowercased()] = entry }
 
-        var next = document
-        var changed = false
+        // 0. Drop existing pads superseded by a tombstone (always keep at least one pad).
+        var survivingPads: [ScratchpadPad] = []
+        for pad in next.pads {
+            let key = Self.safeFileStem(for: pad.name).lowercased()
+            let padMs = pad.modifiedAt.map { floor($0.timeIntervalSince1970 * 1000) } ?? 0
+            if let tombMs = tombstones[key], tombMs >= padMs {
+                removeMarkdownFiles(matchingLowerStem: key, in: hadronDir, coordinated: false)
+                if let cloudDir = resolvedCloudDir { removeMarkdownFiles(matchingLowerStem: key, in: cloudDir, coordinated: true) }
+                changed = true
+                continue
+            }
+            if let tombMs = tombstones[key], padMs > tombMs {
+                tombstones.removeValue(forKey: key)
+                changed = true
+            }
+            survivingPads.append(pad)
+        }
+        if survivingPads.isEmpty, let fallback = next.pads.first {
+            survivingPads = [ScratchpadPad(id: fallback.id, name: fallback.name, text: "", modifiedAt: nil)]
+        }
+        if survivingPads.count != next.pads.count {
+            next.pads = survivingPads
+            if !next.pads.contains(where: { $0.id == next.selectedID }), let first = next.pads.first {
+                next.selectedID = first.id
+            }
+        }
 
         // 1. Reconcile existing pads with disk notes.
         for index in next.pads.indices {
@@ -85,32 +114,48 @@ final class NotesSyncService: ObservableObject {
             let stem = Self.safeFileStem(for: pad.name)
             let key = stem.lowercased()
             if let disk = byLowerStem[key] {
+                let diskMs = floor(disk.modifiedAt.timeIntervalSince1970 * 1000)
+                if let tombMs = tombstones[key], tombMs >= diskMs {
+                    removeMarkdownFiles(matchingLowerStem: key, in: hadronDir, coordinated: false)
+                    if let cloudDir = resolvedCloudDir { removeMarkdownFiles(matchingLowerStem: key, in: cloudDir, coordinated: true) }
+                    continue
+                }
                 let padDate = pad.modifiedAt ?? .distantPast
                 if disk.modifiedAt.timeIntervalSince(padDate) > 1.5, disk.text != pad.text {
                     next.pads[index].text = disk.text
                     next.pads[index].modifiedAt = disk.modifiedAt
+                    tombstones.removeValue(forKey: key)
                     changed = true
                 } else if !pad.text.isEmpty,
                           padDate.timeIntervalSince(disk.modifiedAt) > 1.5 || (pad.modifiedAt != nil && pad.text != disk.text && padDate >= disk.modifiedAt) {
                     writePadText(pad.text, to: disk.url, modifiedAt: pad.modifiedAt)
-                    if iCloudSyncEnabled {
-                        mirrorToICloud(stem: stem, text: pad.text, modifiedAt: pad.modifiedAt)
-                    }
+                    if let cloudDir = resolvedCloudDir { mirrorToICloud(stem: stem, text: pad.text, modifiedAt: pad.modifiedAt, in: cloudDir) }
                 }
             } else if !pad.text.isEmpty {
                 let url = Self.noteURL(for: pad.name, in: hadronDir)
                 writePadText(pad.text, to: url, modifiedAt: pad.modifiedAt)
-                if iCloudSyncEnabled {
-                    mirrorToICloud(stem: stem, text: pad.text, modifiedAt: pad.modifiedAt)
-                }
+                if let cloudDir = resolvedCloudDir { mirrorToICloud(stem: stem, text: pad.text, modifiedAt: pad.modifiedAt, in: cloudDir) }
             }
         }
 
-        // 2. Import new `.md` notes from Hadron (never delete extra files on disk if at pad limit).
+        // 2. Import new `.md` notes from Hadron, skipping and pruning tombstoned files.
         let existingKeys = Set(next.pads.map { Self.safeFileStem(for: $0.name).lowercased() })
-        let unmapped = diskEntries
-            .filter { !existingKeys.contains($0.stem.lowercased()) }
-            .sorted { $0.modifiedAt > $1.modifiedAt }
+        var unmapped: [(url: URL, stem: String, text: String, modifiedAt: Date)] = []
+        for entry in diskEntries {
+            let key = entry.stem.lowercased()
+            if existingKeys.contains(key) { continue }
+            let entryMs = floor(entry.modifiedAt.timeIntervalSince1970 * 1000)
+            if let tombMs = tombstones[key], tombMs >= entryMs {
+                removeMarkdownFiles(matchingLowerStem: key, in: hadronDir, coordinated: false)
+                if let cloudDir = resolvedCloudDir { removeMarkdownFiles(matchingLowerStem: key, in: cloudDir, coordinated: true) }
+                continue
+            }
+            if tombstones[key] != nil { tombstones.removeValue(forKey: key); changed = true }
+            unmapped.append(entry)
+        }
+        unmapped.sort { $0.modifiedAt > $1.modifiedAt }
+        let normalizedTombs: [String: Double]? = tombstones.isEmpty ? nil : tombstones
+        if next.tombstones != normalizedTombs { next.tombstones = normalizedTombs; changed = true }
 
         if !unmapped.isEmpty {
             let onlyUntouchedDefault = next.pads.count == 1
@@ -208,8 +253,39 @@ final class NotesSyncService: ObservableObject {
         }
     }
 
-    private func mirrorToICloud(stem: String, text: String, modifiedAt: Date?) {
-        let dir = Self.iCloudNotesURL
+    func deletePadFromDisk(name: String,
+                           hadronDir: URL = NotesSyncService.hadronNotesURL,
+                           iCloudDir: URL = NotesSyncService.iCloudNotesURL) {
+        let key = Self.safeFileStem(for: name).lowercased()
+        lastSelfWriteAt = Date()
+        removeMarkdownFiles(matchingLowerStem: key, in: hadronDir, coordinated: false)
+        ioQueue.async { [weak self] in
+            guard let self else { return }
+            self.removeMarkdownFiles(matchingLowerStem: key, in: iCloudDir, coordinated: true)
+            DispatchQueue.main.async { self.lastSyncedAt = Date() }
+        }
+    }
+
+    private func removeMarkdownFiles(matchingLowerStem key: String, in directory: URL, coordinated: Bool) {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { return }
+        for url in urls where url.pathExtension.lowercased() == "md" {
+            let stemKey = Self.safeFileStem(for: url.deletingPathExtension().lastPathComponent).lowercased()
+            guard stemKey == key else { continue }
+            lastSelfWriteAt = Date()
+            if coordinated {
+                let coordinator = NSFileCoordinator(filePresenter: nil)
+                var err: NSError?
+                coordinator.coordinate(writingItemAt: url, options: .forDeleting, error: &err) { coordURL in
+                    try? fm.removeItem(at: coordURL)
+                }
+            } else {
+                try? fm.removeItem(at: url)
+            }
+        }
+    }
+
+    private func mirrorToICloud(stem: String, text: String, modifiedAt: Date?, in dir: URL = NotesSyncService.iCloudNotesURL) {
         let url = dir.appendingPathComponent(stem + ".md")
         guard let data = text.data(using: .utf8) else { return }
         Self.coordinate(writingTo: url) { target in
@@ -221,7 +297,7 @@ final class NotesSyncService: ObservableObject {
         }
     }
 
-    private func syncICloudMirrorWithHadron(hadronDir: URL, iCloudDir: URL) {
+    private func syncICloudMirrorWithHadron(hadronDir: URL, iCloudDir: URL, tombstones: [String: Double] = [:]) {
         let fm = FileManager.default
         guard fm.fileExists(atPath: iCloudDir.deletingLastPathComponent().path) else { return }
         try? fm.createDirectory(at: iCloudDir, withIntermediateDirectories: true)
@@ -234,6 +310,11 @@ final class NotesSyncService: ObservableObject {
 
         for cloud in cloudFiles {
             let key = cloud.stem.lowercased()
+            let cloudMs = floor(cloud.modifiedAt.timeIntervalSince1970 * 1000)
+            if let tombMs = tombstones[key], tombMs >= cloudMs {
+                removeMarkdownFiles(matchingLowerStem: key, in: iCloudDir, coordinated: true)
+                continue
+            }
             if let local = hadronByKey[key] {
                 if cloud.modifiedAt.timeIntervalSince(local.modifiedAt) > 1.5, cloud.text != local.text {
                     writePadText(cloud.text, to: local.url, modifiedAt: cloud.modifiedAt)
@@ -246,9 +327,15 @@ final class NotesSyncService: ObservableObject {
 
         for local in hadronFiles {
             let key = local.stem.lowercased()
+            let localMs = floor(local.modifiedAt.timeIntervalSince1970 * 1000)
+            if let tombMs = tombstones[key], tombMs >= localMs {
+                removeMarkdownFiles(matchingLowerStem: key, in: hadronDir, coordinated: false)
+                removeMarkdownFiles(matchingLowerStem: key, in: iCloudDir, coordinated: true)
+                continue
+            }
             let cloud = cloudByKey[key]
             if cloud == nil || (local.modifiedAt.timeIntervalSince(cloud!.modifiedAt) > 1.5 && local.text != cloud!.text) {
-                mirrorToICloud(stem: local.stem, text: local.text, modifiedAt: local.modifiedAt)
+                mirrorToICloud(stem: local.stem, text: local.text, modifiedAt: local.modifiedAt, in: iCloudDir)
             }
         }
     }

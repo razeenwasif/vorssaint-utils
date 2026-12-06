@@ -200,9 +200,15 @@ final class ScratchpadService: NSObject, ObservableObject, NSWindowDelegate {
             _ = loadApplyingRetention()
             return
         }
-        guard let document else { return }
+        guard var document else { return }
+        let defaultName = FeatureStrings.scratchpad(L10n.shared.language).pageTitle
+        var mergedExternal = false
+        if let external = store.readExternalDocument(defaultName: defaultName),
+           document.mergeTombstones(from: external.tombstones) {
+            mergedExternal = true
+        }
         let synced = NotesSyncService.shared.syncWithDisk(document: document)
-        if synced.changed {
+        if synced.changed || mergedExternal {
             _ = save(synced.document)
             apply(synced.document)
         }
@@ -271,7 +277,11 @@ final class ScratchpadService: NSObject, ObservableObject, NSWindowDelegate {
 
     @discardableResult
     func closePad(_ id: UUID) -> Bool {
+        let removedName = document?.pads.first(where: { $0.id == id })?.name
         guard let document, let next = document.removing(id), save(next) else { return false }
+        if let removedName {
+            NotesSyncService.shared.deletePadFromDisk(name: removedName)
+        }
         apply(next, focus: true)
         return true
     }
